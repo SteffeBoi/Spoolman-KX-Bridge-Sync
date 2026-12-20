@@ -10,6 +10,8 @@ from urllib.request import Request, urlopen
 
 LOGGER = logging.getLogger("spoolman-kx-bridge-sync")
 PAGE_SIZE = 100
+KX_BRIDGE_ACTIVE_SPOOLS_PATH = "/kx/spoolman/active-spool"
+KX_BRIDGE_STATUS_PATH = "/kx/spoolman/status"
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ class Config:
             raise ValueError("POLL_INTERVAL_SECONDS must be greater than zero")
 
         spoolman_url = os.getenv("SPOOLMAN_URL", "").strip().rstrip("/")
-        kx_bridge_url = os.getenv("KX_BRIDGE_URL", "").strip()
+        kx_bridge_url = os.getenv("KX_BRIDGE_URL", "").strip().rstrip("/")
         if not spoolman_url:
             raise ValueError("SPOOLMAN_URL is required")
         if not kx_bridge_url:
@@ -125,16 +127,63 @@ def build_slot_spools(spools, slot_locations):
     return {"slot_spools": slot_spools}
 
 
-def post_active_spools(config, payload):
+def build_slot_color_signature(spools, slot_locations):
+    spools_by_location = {}
+    for spool in spools:
+        location = spool.get("location")
+        if location in slot_locations:
+            spools_by_location.setdefault(location, []).append(spool)
+
+    colors = {}
+    for slot, location in enumerate(slot_locations):
+        matching_spools = spools_by_location.get(location, [])
+        if not matching_spools:
+            continue
+        filament = matching_spools[0].get("filament")
+        color = filament.get("color_hex") if isinstance(filament, dict) else None
+        colors[str(slot)] = color
+    return colors
+
+
+def _kx_bridge_headers(config):
     headers = {}
     if config.kx_bridge_token:
         headers["Authorization"] = "Bearer {}".format(config.kx_bridge_token)
-    _request_json(config.kx_bridge_url, method="POST", body=payload, headers=headers)
+    return headers
+
+
+def post_active_spools(config, payload):
+    _request_json(
+        "{}{}".format(config.kx_bridge_url, KX_BRIDGE_ACTIVE_SPOOLS_PATH),
+        method="POST",
+        body=payload,
+        headers=_kx_bridge_headers(config),
+    )
+
+
+def fetch_active_slot_spools(config):
+    response = _request_json(
+        "{}{}".format(config.kx_bridge_url, KX_BRIDGE_STATUS_PATH),
+        headers=_kx_bridge_headers(config),
+    )
+    if not isinstance(response, dict):
+        raise ValueError("KX Bridge returned an unexpected status response")
+    slot_spools = response.get("slot_spools")
+    if not isinstance(slot_spools, dict):
+        raise ValueError("KX Bridge status response has no slot_spools mapping")
+    for slot, spool_id in slot_spools.items():
+        if not isinstance(slot, str):
+            raise ValueError("KX Bridge returned an invalid slot number")
+        if isinstance(spool_id, bool) or not isinstance(spool_id, int):
+            raise ValueError("KX Bridge returned an invalid spool ID")
+    return slot_spools
 
 
 def sync_once(config):
     spools = fetch_spools(config)
-    return build_slot_spools(spools, config.slot_locations)
+    payload = build_slot_spools(spools, config.slot_locations)
+    colors = build_slot_color_signature(spools, config.slot_locations)
+    return payload, colors
 
 
 def run():
@@ -143,7 +192,7 @@ def run():
         format="%(asctime)s %(levelname)s %(message)s",
     )
     config = Config.from_environment()
-    last_successful_payload = None
+    last_successful_state = None
     LOGGER.info(
         "Starting sync for %d slots; polling every %d seconds",
         len(config.slot_locations),
@@ -152,10 +201,15 @@ def run():
 
     while True:
         try:
-            payload = sync_once(config)
-            if payload != last_successful_payload:
+            payload, colors = sync_once(config)
+            state = (payload, colors)
+            current_slot_spools = fetch_active_slot_spools(config)
+            if (
+                state != last_successful_state
+                or current_slot_spools != payload["slot_spools"]
+            ):
                 post_active_spools(config, payload)
-                last_successful_payload = payload
+                last_successful_state = state
                 LOGGER.info("Synchronized active spools: %s", payload["slot_spools"])
         except (OSError, ValueError, RuntimeError) as exc:
             LOGGER.error("Synchronization failed: %s", exc)

@@ -1,7 +1,15 @@
 import unittest
 from unittest.mock import patch
 
-from main import Config, build_slot_spools, fetch_spools, post_active_spools
+from main import (
+    Config,
+    build_slot_spools,
+    fetch_active_slot_spools,
+    fetch_spools,
+    post_active_spools,
+    run,
+    sync_once,
+)
 
 
 LOCATIONS = [
@@ -56,7 +64,7 @@ class SpoolmanApiTests(unittest.TestCase):
     def setUp(self):
         self.config = Config(
             spoolman_url="http://spoolman:8000",
-            kx_bridge_url="https://bridge.example/kx/spoolman/active-spool",
+            kx_bridge_url="https://bridge.example",
             slot_locations=LOCATIONS,
             poll_interval_seconds=30,
             spoolman_api_key="spoolman-secret",
@@ -78,11 +86,50 @@ class SpoolmanApiTests(unittest.TestCase):
         post_active_spools(self.config, payload)
 
         request_json.assert_called_once_with(
-            self.config.kx_bridge_url,
+            "https://bridge.example/kx/spoolman/active-spool",
             method="POST",
             body=payload,
             headers={"Authorization": "Bearer bridge-secret"},
         )
+
+    @patch("main._request_json", return_value={"slot_spools": {"0": 23}})
+    def test_reads_current_slot_mapping_from_status_endpoint(self, request_json):
+        self.assertEqual(fetch_active_slot_spools(self.config), {"0": 23})
+        request_json.assert_called_once_with(
+            "https://bridge.example/kx/spoolman/status",
+            headers={"Authorization": "Bearer bridge-secret"},
+        )
+
+    @patch("main.fetch_spools")
+    def test_sync_once_tracks_color_changes_for_assigned_spools(self, fetch):
+        fetch.side_effect = [
+            [{"id": 23, "location": LOCATIONS[0], "filament": {"color_hex": "FF0000"}}],
+            [{"id": 23, "location": LOCATIONS[0], "filament": {"color_hex": "00FF00"}}],
+        ]
+
+        first_state = sync_once(self.config)
+        second_state = sync_once(self.config)
+
+        self.assertEqual(first_state[0], second_state[0])
+        self.assertNotEqual(first_state[1], second_state[1])
+
+    def test_sync_loop_repairs_manual_slot_changes_in_kx_bridge(self):
+        payload = {"slot_spools": {"0": 23}}
+        with (
+            patch("main.Config.from_environment", return_value=self.config),
+            patch("main.sync_once", return_value=(payload, {"0": "FF0000"})),
+            patch(
+                "main.fetch_active_slot_spools",
+                side_effect=[{"0": 23}, {"0": 23}, {"0": 99}],
+            ),
+            patch("main.post_active_spools") as post_active_spools_mock,
+            patch("main.time.sleep", side_effect=[None, None, KeyboardInterrupt]),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run()
+
+        self.assertEqual(post_active_spools_mock.call_count, 2)
+        post_active_spools_mock.assert_called_with(self.config, payload)
 
 
 if __name__ == "__main__":
