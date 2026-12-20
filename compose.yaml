@@ -1,0 +1,12 @@
+services:
+  spoolman-kx-bridge-sync:
+    build: .
+    container_name: spoolman-kx-bridge-sync
+    restart: unless-stopped
+    environment:
+      SPOOLMAN_URL: ${SPOOLMAN_URL}
+      SPOOLMAN_API_KEY: ${SPOOLMAN_API_KEY:-}
+      KX_BRIDGE_URL: ${KX_BRIDGE_URL}
+      KX_BRIDGE_TOKEN: ${KX_BRIDGE_TOKEN:-}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-30}
+      SLOT_LOCATIONS: ${SLOT_LOCATIONS:-AnycubicKobraX S1,AnycubicKobraX S2,AnycubicKobraX S3,AnycubicKobraX S4}
