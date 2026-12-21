@@ -15,14 +15,15 @@ in KX Bridge. It does not integrate with OrcaSlicer.
   `AnycubicKobraX S4` to slot `3`.
 - The service reads KX Bridge's current slot mapping from its status endpoint
   and posts the matching spool IDs when they differ from Spoolman. KX Bridge
-  can use those IDs to retrieve spool details, including color, from Spoolman.
+  can use those IDs to retrieve spool details from Spoolman.
 - Empty locations are omitted from `slot_spools`.
 - If multiple spools have the same configured location, that poll is rejected
   instead of selecting an arbitrary spool.
-- The status endpoint is checked every poll. The active-spool endpoint is
-  called at startup, when KX Bridge's slot mapping differs, or when the color
-  of an assigned filament changes. Color remains sourced from Spoolman; the
-  service resends the slot IDs so KX Bridge can refresh its spool details.
+- The status endpoint and `/api/state` are checked every poll. When an
+  assigned spool's Spoolman material or color differs from the loaded AMS slot,
+  the service updates it through `/api/ams/set_slot`. Spoolman material is sent
+  as the slot type, and its hex color is converted to RGB.
+- If Spoolman has no material or color, that AMS field is left unchanged.
 - Successful polls with no changes are intentionally not logged. Errors and
   actual synchronizations are logged.
 
@@ -34,7 +35,7 @@ Copy `.env.example` to `.env` and set:
 | --- | --- |
 | `SPOOLMAN_URL` | Spoolman base URL, without `/api/v1`, for example `http://spoolman:8000`. |
 | `SPOOLMAN_API_KEY` | Optional Spoolman API key, sent as `X-API-KEY`. |
-| `KX_BRIDGE_URL` | KX Bridge base URL, for example `http://kx:5000`. The service appends `/kx/spoolman/status` and `/kx/spoolman/active-spool`. |
+| `KX_BRIDGE_URL` | KX Bridge base URL, for example `http://kx:5000`. The service appends `/kx/spoolman/status`, `/kx/spoolman/active-spool`, `/api/state`, and `/api/ams/set_slot`. |
 | `KX_BRIDGE_TOKEN` | Optional bearer token for KX Bridge. |
 | `POLL_INTERVAL_SECONDS` | Poll interval in seconds; defaults to `30`. |
 | `SLOT_LOCATIONS` | Comma-separated locations ordered by KX Bridge slot number. |
@@ -42,7 +43,8 @@ Copy `.env.example` to `.env` and set:
 Both services must be reachable from the Docker container. If Spoolman is in
 another Docker network or on another host, use a URL reachable from that network.
 The KX Bridge version must provide `GET /kx/spoolman/status` with a
-`slot_spools` mapping as described in its API.
+`slot_spools` mapping, `GET /api/state` with an `ams_slots` list, and
+`POST /api/ams/set_slot` accepting a material type and RGB color.
 If you already have a `.env` file, change `KX_BRIDGE_URL` from the full
 `.../kx/spoolman/active-spool` endpoint to the base URL, such as
 `http://kx:5000`.
@@ -67,3 +69,7 @@ poll. Credentials should be kept in the local `.env` file and not committed.
 ```sh
 python -m unittest
 ```
+
+## AI disclaimer
+
+This is entirely coded by CoPilot. I merely provided the instructions and tested the functionality.

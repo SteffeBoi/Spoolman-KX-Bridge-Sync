@@ -12,6 +12,8 @@ LOGGER = logging.getLogger("spoolman-kx-bridge-sync")
 PAGE_SIZE = 100
 KX_BRIDGE_ACTIVE_SPOOLS_PATH = "/kx/spoolman/active-spool"
 KX_BRIDGE_STATUS_PATH = "/kx/spoolman/status"
+KX_BRIDGE_STATE_PATH = "/api/state"
+KX_BRIDGE_SET_SLOT_PATH = "/api/ams/set_slot"
 
 
 @dataclass(frozen=True)
@@ -127,22 +129,60 @@ def build_slot_spools(spools, slot_locations):
     return {"slot_spools": slot_spools}
 
 
-def build_slot_color_signature(spools, slot_locations):
+def build_slot_filament_signature(spools, slot_locations):
     spools_by_location = {}
     for spool in spools:
         location = spool.get("location")
         if location in slot_locations:
             spools_by_location.setdefault(location, []).append(spool)
 
-    colors = {}
+    filament_settings = {}
     for slot, location in enumerate(slot_locations):
         matching_spools = spools_by_location.get(location, [])
         if not matching_spools:
             continue
         filament = matching_spools[0].get("filament")
-        color = filament.get("color_hex") if isinstance(filament, dict) else None
-        colors[str(slot)] = color
-    return colors
+        if not isinstance(filament, dict):
+            continue
+        color_hex = filament.get("color_hex")
+        color = color_hex_to_rgb(color_hex, location)
+        material = normalize_material(filament.get("material"), location)
+        if color is not None or material is not None:
+            filament_settings[str(slot)] = {"color": color, "material": material}
+    return filament_settings
+
+
+def normalize_material(material, location):
+    if material is None:
+        return None
+    if not isinstance(material, str):
+        raise ValueError("Spool at location {!r} has an invalid material".format(location))
+    normalized = material.strip().upper()
+    return normalized or None
+
+
+def color_hex_to_rgb(color_hex, location):
+    if color_hex is None or color_hex == "":
+        return None
+    if not isinstance(color_hex, str):
+        raise ValueError("Spool at location {!r} has an invalid color".format(location))
+
+    normalized = color_hex.strip()
+    if normalized.startswith("#"):
+        normalized = normalized[1:]
+    if len(normalized) != 6:
+        raise ValueError(
+            "Spool at location {!r} must have a six-digit hex color".format(location)
+        )
+    try:
+        return [
+            int(normalized[index : index + 2], 16)
+            for index in (0, 2, 4)
+        ]
+    except ValueError as exc:
+        raise ValueError(
+            "Spool at location {!r} has an invalid hex color".format(location)
+        ) from exc
 
 
 def _kx_bridge_headers(config):
@@ -179,11 +219,60 @@ def fetch_active_slot_spools(config):
     return slot_spools
 
 
+def fetch_ams_slots(config):
+    response = _request_json(
+        "{}{}".format(config.kx_bridge_url, KX_BRIDGE_STATE_PATH),
+        headers=_kx_bridge_headers(config),
+    )
+    if not isinstance(response, dict):
+        raise ValueError("KX Bridge returned an unexpected printer state response")
+    ams_slots = response.get("ams_slots")
+    if not isinstance(ams_slots, list):
+        raise ValueError("KX Bridge state response has no ams_slots list")
+
+    slots_by_index = {}
+    for slot in ams_slots:
+        if not isinstance(slot, dict):
+            raise ValueError("KX Bridge returned an invalid AMS slot")
+        index = slot.get("global_index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError("KX Bridge returned an invalid AMS slot index")
+        if str(index) in slots_by_index:
+            raise ValueError("KX Bridge returned duplicate AMS slot indexes")
+        color = slot.get("color")
+        if (
+            not isinstance(color, list)
+            or len(color) != 3
+            or any(
+                isinstance(channel, bool)
+                or not isinstance(channel, int)
+                or channel < 0
+                or channel > 255
+                for channel in color
+            )
+        ):
+            color = None
+        slot_type = slot.get("type")
+        if not isinstance(slot_type, str):
+            raise ValueError("KX Bridge returned an invalid AMS slot type")
+        slots_by_index[str(index)] = {"color": color, "type": slot_type}
+    return slots_by_index
+
+
+def set_active_slot_filament(config, slot_index, slot_type, color):
+    _request_json(
+        "{}{}".format(config.kx_bridge_url, KX_BRIDGE_SET_SLOT_PATH),
+        method="POST",
+        body={"index": slot_index, "type": slot_type, "color": color},
+        headers=_kx_bridge_headers(config),
+    )
+
+
 def sync_once(config):
     spools = fetch_spools(config)
     payload = build_slot_spools(spools, config.slot_locations)
-    colors = build_slot_color_signature(spools, config.slot_locations)
-    return payload, colors
+    filament_settings = build_slot_filament_signature(spools, config.slot_locations)
+    return payload, filament_settings
 
 
 def run():
@@ -192,7 +281,6 @@ def run():
         format="%(asctime)s %(levelname)s %(message)s",
     )
     config = Config.from_environment()
-    last_successful_state = None
     LOGGER.info(
         "Starting sync for %d slots; polling every %d seconds",
         len(config.slot_locations),
@@ -201,16 +289,52 @@ def run():
 
     while True:
         try:
-            payload, colors = sync_once(config)
-            state = (payload, colors)
+            payload, filament_settings = sync_once(config)
             current_slot_spools = fetch_active_slot_spools(config)
-            if (
-                state != last_successful_state
-                or current_slot_spools != payload["slot_spools"]
-            ):
+            if current_slot_spools != payload["slot_spools"]:
                 post_active_spools(config, payload)
-                last_successful_state = state
                 LOGGER.info("Synchronized active spools: %s", payload["slot_spools"])
+
+            current_ams_slots = fetch_ams_slots(config)
+            for slot, desired in filament_settings.items():
+                current_slot = current_ams_slots.get(slot)
+                if current_slot is None:
+                    raise ValueError(
+                        "KX Bridge has no AMS slot configured for index {}".format(slot)
+                    )
+                desired_material = desired["material"]
+                desired_color = desired["color"]
+                material = desired_material or current_slot["type"].strip().upper()
+                color = desired_color or current_slot["color"]
+                material_changed = (
+                    desired_material is not None
+                    and current_slot["type"].strip().upper() != desired_material
+                )
+                color_changed = (
+                    desired_color is not None
+                    and current_slot["color"] != desired_color
+                )
+                if material_changed or color_changed:
+                    if not material:
+                        raise ValueError(
+                            "KX Bridge has no material for AMS slot {}".format(slot)
+                        )
+                    if color is None:
+                        raise ValueError(
+                            "KX Bridge has no valid color for AMS slot {}".format(slot)
+                        )
+                    set_active_slot_filament(
+                        config,
+                        int(slot),
+                        material,
+                        color,
+                    )
+                    LOGGER.info(
+                        "Synchronized filament settings for AMS slot %s: material=%s color=%s",
+                        slot,
+                        material,
+                        color,
+                    )
         except (OSError, ValueError, RuntimeError) as exc:
             LOGGER.error("Synchronization failed: %s", exc)
         time.sleep(config.poll_interval_seconds)

@@ -4,10 +4,13 @@ from unittest.mock import patch
 from main import (
     Config,
     build_slot_spools,
+    color_hex_to_rgb,
+    fetch_ams_slots,
     fetch_active_slot_spools,
     fetch_spools,
     post_active_spools,
     run,
+    set_active_slot_filament,
     sync_once,
 )
 
@@ -59,6 +62,14 @@ class BuildSlotSpoolsTests(unittest.TestCase):
                 LOCATIONS,
             )
 
+    def test_converts_spoolman_hex_color_to_rgb(self):
+        self.assertEqual(color_hex_to_rgb("#12a0FF", LOCATIONS[0]), [18, 160, 255])
+        self.assertIsNone(color_hex_to_rgb(None, LOCATIONS[0]))
+
+    def test_refuses_invalid_spoolman_color(self):
+        with self.assertRaisesRegex(ValueError, "six-digit hex color"):
+            color_hex_to_rgb("#1234", LOCATIONS[0])
+
 
 class SpoolmanApiTests(unittest.TestCase):
     def setUp(self):
@@ -100,36 +111,109 @@ class SpoolmanApiTests(unittest.TestCase):
             headers={"Authorization": "Bearer bridge-secret"},
         )
 
+    @patch(
+        "main._request_json",
+        return_value={
+            "ams_slots": [
+                {"global_index": 0, "type": "PLA", "color": [255, 0, 0]}
+            ]
+        },
+    )
+    def test_reads_current_ams_slot_color_from_printer_state(self, request_json):
+        self.assertEqual(
+            fetch_ams_slots(self.config),
+            {"0": {"type": "PLA", "color": [255, 0, 0]}},
+        )
+        request_json.assert_called_once_with(
+            "https://bridge.example/api/state",
+            headers={"Authorization": "Bearer bridge-secret"},
+        )
+
+    @patch("main._request_json")
+    def test_posts_material_and_rgb_color_to_ams_slot_endpoint(self, request_json):
+        set_active_slot_filament(self.config, 0, "PETG", [255, 0, 0])
+        request_json.assert_called_once_with(
+            "https://bridge.example/api/ams/set_slot",
+            method="POST",
+            body={"index": 0, "type": "PETG", "color": [255, 0, 0]},
+            headers={"Authorization": "Bearer bridge-secret"},
+        )
+
     @patch("main.fetch_spools")
-    def test_sync_once_tracks_color_changes_for_assigned_spools(self, fetch):
+    def test_sync_once_tracks_material_and_color_changes(self, fetch):
         fetch.side_effect = [
-            [{"id": 23, "location": LOCATIONS[0], "filament": {"color_hex": "FF0000"}}],
-            [{"id": 23, "location": LOCATIONS[0], "filament": {"color_hex": "00FF00"}}],
+            [
+                {
+                    "id": 23,
+                    "location": LOCATIONS[0],
+                    "filament": {"color_hex": "#FF0000", "material": "PLA"},
+                }
+            ],
+            [
+                {
+                    "id": 23,
+                    "location": LOCATIONS[0],
+                    "filament": {"color_hex": "00FF00", "material": "PETG"},
+                }
+            ],
         ]
 
         first_state = sync_once(self.config)
         second_state = sync_once(self.config)
 
         self.assertEqual(first_state[0], second_state[0])
-        self.assertNotEqual(first_state[1], second_state[1])
+        self.assertEqual(
+            first_state[1],
+            {"0": {"color": [255, 0, 0], "material": "PLA"}},
+        )
+        self.assertEqual(
+            second_state[1],
+            {"0": {"color": [0, 255, 0], "material": "PETG"}},
+        )
 
-    def test_sync_loop_repairs_manual_slot_changes_in_kx_bridge(self):
+    def test_sync_loop_repairs_manual_mapping_changes(self):
         payload = {"slot_spools": {"0": 23}}
         with (
             patch("main.Config.from_environment", return_value=self.config),
-            patch("main.sync_once", return_value=(payload, {"0": "FF0000"})),
+            patch("main.sync_once", return_value=(payload, {})),
             patch(
                 "main.fetch_active_slot_spools",
-                side_effect=[{"0": 23}, {"0": 23}, {"0": 99}],
+                side_effect=[{"0": 23}, {"0": 99}],
             ),
+            patch("main.fetch_ams_slots", return_value={}),
             patch("main.post_active_spools") as post_active_spools_mock,
-            patch("main.time.sleep", side_effect=[None, None, KeyboardInterrupt]),
+            patch("main.time.sleep", side_effect=[None, KeyboardInterrupt]),
         ):
             with self.assertRaises(KeyboardInterrupt):
                 run()
 
-        self.assertEqual(post_active_spools_mock.call_count, 2)
-        post_active_spools_mock.assert_called_with(self.config, payload)
+        post_active_spools_mock.assert_called_once_with(self.config, payload)
+
+    def test_sync_loop_updates_material_and_color_when_they_differ(self):
+        payload = {"slot_spools": {"0": 23}}
+        settings = {"0": {"color": [255, 0, 0], "material": "PETG"}}
+        with (
+            patch("main.Config.from_environment", return_value=self.config),
+            patch("main.sync_once", return_value=(payload, settings)),
+            patch("main.fetch_active_slot_spools", return_value={"0": 23}),
+            patch("main.fetch_ams_slots") as fetch_slots_mock,
+            patch("main.post_active_spools") as post_active_spools_mock,
+            patch("main.set_active_slot_filament") as set_filament_mock,
+            patch("main.time.sleep", side_effect=[None, None, KeyboardInterrupt]),
+        ):
+            fetch_slots_mock.side_effect = [
+                {"0": {"type": "PLA", "color": [255, 0, 0]}},
+                {"0": {"type": "PETG", "color": [0, 0, 255]}},
+                {"0": {"type": "PETG", "color": [255, 0, 0]}},
+            ]
+            with self.assertRaises(KeyboardInterrupt):
+                run()
+
+        self.assertEqual(post_active_spools_mock.call_count, 0)
+        self.assertEqual(set_filament_mock.call_count, 2)
+        set_filament_mock.assert_called_with(
+            self.config, 0, "PETG", [255, 0, 0]
+        )
 
 
 if __name__ == "__main__":
