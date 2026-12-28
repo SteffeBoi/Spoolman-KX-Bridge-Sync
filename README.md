@@ -1,75 +1,143 @@
 # Spoolman KX Bridge Sync
 
-A small Docker service that polls Spoolman and updates the active spool slots
-in KX Bridge. It does not integrate with OrcaSlicer.
+A Docker service that synchronizes Spoolman spool assignments, AMS material and colour information, and filament print profiles with KX Bridge.
+
+The service uses Spoolman as the source of truth for spool assignments and filament-profile selections. KX Bridge makes the selected filament profiles available to OrcaSlicer.
+
+## Features
+
+- Synchronizes Spoolman spool locations with KX Bridge slots.
+- Updates AMS material and colour information using Spoolman filament data.
+- Supports automatic filament-profile selection using Spoolman custom fields.
+- Matches filament profiles by profile ID, profile name, or both.
+- Falls back to the KX Bridge `Default` profile when no unambiguous match is found.
+- Detects and repairs manual changes to slot assignments and profiles.
+- Supports multiple configured AMS slots.
+- Rejects duplicate spool assignments to a configured location rather than choosing arbitrarily.
 
 ## How it works
 
+### Spool and AMS synchronization
+
 - The service reads spools from the Spoolman REST API.
-- It matches each configured Spoolman location exactly.
-- Synchronization is one-way: Spoolman is the source of truth. Changes made
-  directly in KX Bridge are not written back to Spoolman; the service detects
-  assignment differences and restores the Spoolman mapping.
-- Slot order in `SLOT_LOCATIONS` determines the KX Bridge slot number, starting
-  at `0`. The default maps `AnycubicKobraX S1` to slot `0` through
-  `AnycubicKobraX S4` to slot `3`.
-- The service reads KX Bridge's current slot mapping from its status endpoint
-  and posts the matching spool IDs when they differ from Spoolman. KX Bridge
-  can use those IDs to retrieve spool details from Spoolman.
+- It matches configured Spoolman locations exactly.
+- Synchronization is one-way: Spoolman is the source of truth. Changes made directly in KX Bridge are not written back to Spoolman.
+- Slot order in `SLOT_LOCATIONS` determines the KX Bridge slot number, starting at `0`.
+- The service reads KX Bridge's current slot mapping and updates it when it differs from Spoolman.
 - Empty locations are omitted from `slot_spools`.
-- If multiple spools have the same configured location, that poll is rejected
-  instead of selecting an arbitrary spool.
-- The status endpoint and `/api/state` are checked every poll. When an
-  assigned spool's Spoolman material or color differs from the loaded AMS slot,
-  the service updates it through `/api/ams/set_slot`. Spoolman material is sent
-  as the slot type, and its hex color is converted to RGB.
-- If Spoolman has no material or color, that AMS field is left unchanged.
-- Successful polls with no changes are intentionally not logged. Errors and
-  actual synchronizations are logged.
+- If multiple spools have the same configured location, that poll is rejected instead of selecting an arbitrary spool.
+- The service checks KX Bridge's status endpoint and `/api/state` every poll.
+- When an assigned spool's Spoolman material or colour differs from the loaded AMS slot, the service updates it through `/api/ams/set_slot`.
+- Spoolman material is sent as the slot type, and its hexadecimal colour is converted to RGB.
+- If Spoolman has no material or colour, that AMS field is left unchanged.
+
+### Filament-profile synchronization
+
+The service can also select a KX Bridge filament profile for each occupied slot.
+
+It reads two optional custom fields from Spoolman:
+
+- `filament_id` — the ID of the desired KX Bridge filament profile.
+- `print_profile` — the exact profile name, optionally including the vendor as `Vendor: Profile Name`.
+
+These fields can be stored on either the individual spool or its underlying filament definition. A spool-level value takes precedence.
+
+Each synchronization cycle:
+
+1. Reads the available filament profiles from KX Bridge.
+2. Reads the current profile assigned to each KX Bridge slot.
+3. Determines the requested profile from the Spoolman custom fields.
+4. Matches the requested profile against the available KX Bridge profiles.
+5. Updates the slot only when its current profile differs from the desired profile.
+
+If a profile ID is unique, it is sufficient to identify the profile. If an ID is shared by multiple profiles, the profile name can disambiguate it. If an ID does not match, the service can still attempt an exact name match.
+
+If neither field produces one unambiguous match, the service assigns the KX Bridge `Default` profile.
+
+Empty Spoolman locations are omitted, so an empty slot's existing profile is not reset.
+
+KX Bridge exposes the selected profile to OrcaSlicer. This service does not communicate directly with OrcaSlicer.
+
+See [Filament Profile Matching](docs/filament-profile-matching.md) for the full explanation and examples.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and set:
+Copy `.env.example` to `.env` and configure the values:
 
 | Variable | Description |
 | --- | --- |
 | `SPOOLMAN_URL` | Spoolman base URL, without `/api/v1`, for example `http://spoolman:8000`. |
 | `SPOOLMAN_API_KEY` | Optional Spoolman API key, sent as `X-API-KEY`. |
-| `KX_BRIDGE_URL` | KX Bridge base URL, for example `http://kx:5000`. The service appends `/kx/spoolman/status`, `/kx/spoolman/active-spool`, `/api/state`, and `/api/ams/set_slot`. |
+| `KX_BRIDGE_URL` | KX Bridge base URL, for example `http://kx-bridge:7125`. |
 | `KX_BRIDGE_TOKEN` | Optional bearer token for KX Bridge. |
 | `POLL_INTERVAL_SECONDS` | Poll interval in seconds; defaults to `30`. |
-| `SLOT_LOCATIONS` | Comma-separated locations ordered by KX Bridge slot number. |
+| `SLOT_LOCATIONS` | Comma-separated Spoolman locations ordered by KX Bridge slot number. |
 
-Both services must be reachable from the Docker container. If Spoolman is in
-another Docker network or on another host, use a URL reachable from that network.
-The KX Bridge version must provide `GET /kx/spoolman/status` with a
-`slot_spools` mapping, `GET /api/state` with an `ams_slots` list, and
-`POST /api/ams/set_slot` accepting a material type and RGB color.
-If you already have a `.env` file, change `KX_BRIDGE_URL` from the full
-`.../kx/spoolman/active-spool` endpoint to the base URL, such as
-`http://kx:5000`.
+Both services must be reachable from the Docker container.
+
+The KX Bridge version must support the endpoints used by this service:
+
+**Spool and AMS synchronization**
+
+- `GET /kx/spoolman/status`
+- `GET /kx/spoolman/active-spool`
+- `GET /api/state`
+- `POST /api/ams/set_slot`
+
+**Filament-profile synchronization**
+
+- `GET /kx/filament/profiles`
+- `GET /kx/filament/slots`
+- `POST /kx/filament/slots/{slot}/profile`
+
+The service expects the profile endpoints to return their data in a `result` field.
+
+If you already have a `.env` file, make sure `KX_BRIDGE_URL` contains the base URL rather than the full `/kx/spoolman/active-spool` endpoint.
+
+## Docker networks
+
+Both Spoolman and KX Bridge must be reachable by the synchronization container.
+
+If the services are on separate Docker networks, connect the synchronization container to both networks or configure URLs that are reachable from its network.
+
+The included Compose configuration uses external Docker networks. Adjust the network names if your installation uses different names.
 
 ## Run
 
+Build and start the service:
+
 ```sh
 docker compose up -d --build
+```
+
+View the logs:
+
+```sh
 docker compose logs -f
 ```
 
-Use `--build` on the first start and after changing `main.py` or `Dockerfile`,
-so Docker rebuilds the service image. For routine starts/restarts, or after
-changing `.env` or `compose.yaml`, use `docker compose up -d` without
-`--build`; Compose reuses the existing image and applies configuration changes.
+Use `--build` on the first start and after changing `main.py`, `profile_sync.py`, or the Dockerfile.
 
-The service logs connection and synchronization errors and retries on the next
-poll. Credentials should be kept in the local `.env` file and not committed.
+For routine restarts, or after changing `.env` or `compose.yaml`, use:
+
+```sh
+docker compose up -d
+```
+
+Successful polls with no changes are intentionally not logged. Errors and actual synchronizations are logged.
 
 ## Test
+
+Run the unit tests:
 
 ```sh
 python -m unittest
 ```
 
-## AI disclaimer
+## Development
 
-This is entirely coded by CoPilot. I merely provided the instructions and tested the functionality.
+This project was developed and tested against a working Spoolman and KX Bridge installation. Contributions, testing, and feedback are welcome.
+
+### AI-assisted development
+
+This project was developed with assistance from AI tools. The project owner provided the requirements, reviewed the generated code, tested its functionality, and made implementation decisions.
