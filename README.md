@@ -4,6 +4,14 @@ A Docker service that synchronizes Spoolman spool assignments, AMS material and 
 
 The service uses Spoolman as the source of truth for spool assignments and filament-profile selections. KX Bridge makes the selected filament profiles available to OrcaSlicer.
 
+### Original Project and Attribution
+
+This repository is a fork of [Spoolman-KX-Bridge-Sync](https://github.com/SteffeBoi/Spoolman-KX-Bridge-Sync), originally created by [SteffeBoi](https://github.com/SteffeBoi).
+
+This fork builds upon the original project, extending its functionality with automatic filament-profile synchronization between Spoolman and KX Bridge, along with additional configuration, documentation, and improvements.
+
+Credit and thanks to the original author for creating the foundation for this project.
+
 ## Features
 
 - Synchronizes Spoolman spool locations with KX Bridge slots.
