@@ -10,14 +10,3 @@ services:
       KX_BRIDGE_TOKEN: ${KX_BRIDGE_TOKEN:-}
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-30}
       SLOT_LOCATIONS: ${SLOT_LOCATIONS:-AnycubicKobraX S1,AnycubicKobraX S2,AnycubicKobraX S3,AnycubicKobraX S4}
-    networks:
-      - spoolman
-      - kx-bridge
-
-networks:
-  spoolman:
-    external: true
-    name: spoolman_default
-  kx-bridge:
-    external: true
-    name: kx-bridge-release_default
